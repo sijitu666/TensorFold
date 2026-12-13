@@ -41,6 +41,14 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
     }
     const qwen = checked.widths.top_k == @import("cuda_widths.zig").qwen4_moe.top_k;
     if (qwen and o.tp != 1) return error.UnsupportedQuantization;
+    // Enable Qwen4's native video on the single-rank path, and keep older Flash Next image-only.
+    if (!qwen) {
+        if (o.vision) |*v| {
+            v.video_tokens = 0;
+            v.max_videos = 0;
+            v.max_frames = 0;
+        }
+    }
     try config.serves(mode, o.tp);
     if (o.tp != 1 and mode == .affine) return error.FlashNextRanksNeedModelopt;
     if (o.tp != 1 and captured != null) return error.FlashNextRanksOnCapturedGlue;
@@ -157,7 +165,7 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
                 .dflash = o.drafter != null,
                 .tp2_head = false,
                 .chunk = e.busy_chunk,
-                .image_fixed = if (o.vision) |v| @as(usize, v.image_tokens) * e.heads.hidden() * 2 else 0,
+                .image_fixed = if (o.vision) |v| @import("qwen_vision").media.maxRows(v) * e.heads.hidden() * 2 else 0,
                 .image_per_row = if (o.vision != null) 16 else 0,
             };
             const streams_n: u64 = @max(1, @as(u64, o.requested_lanes));
@@ -234,7 +242,7 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
         .dflash = own.dflash != null,
         .tp2_head = o.drafts and o.tp == 2,
         .chunk = own.engine.chunk,
-        .image_fixed = if (o.vision) |v| @as(usize, v.image_tokens) * own.engine.heads.hidden() * 2 else 0,
+        .image_fixed = if (o.vision) |v| @import("qwen_vision").media.maxRows(v) * own.engine.heads.hidden() * 2 else 0,
         .image_per_row = if (o.vision != null) 16 else 0,
     };
     // contiguous caches without --slide (one rank or two, with or without --vision): each request reserves its own rows
@@ -297,10 +305,10 @@ fn logitsBytes(round_streams: usize) usize {
     return @max(round_streams, mtp.round_rows) * prompt.vocabulary * 2;
 }
 
-/// A stream's image rows with --vision (its media state), else none.
+/// A stream's image and video rows with --vision (its media state), else none.
 fn visionBytes(o: anytype, hidden: usize) usize {
     const v = o.vision orelse return 0;
-    return @as(usize, v.image_tokens) * hidden * 2 + 16 * o.context;
+    return @import("qwen_vision").media.maxRows(v) * hidden * 2 + 16 * o.context;
 }
 
 /// A captured set must provide every launch before it can replace the owned glue.
